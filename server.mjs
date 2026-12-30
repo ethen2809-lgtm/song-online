@@ -4,54 +4,199 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 
-// src/engine/bank.ts
-var START_MIN = 100;
-var START_MAX = 1e7;
-var ALL_IDS = ["player", "ai1", "ai2", "ai3", "ai4"];
-var stakeOptions = (start) => [...new Set([0.02, 0.05, 0.1, 0.25].map((f) => Math.max(1, Math.round(start * f))))];
-function createBank(start, record = {}) {
-  return { start, chips: Object.fromEntries(ALL_IDS.map((id) => [id, start])), record, lastWinnerId: null, stake: 0, lastChange: {} };
+// src/engine/turnManager.ts
+var currentPlayer = (state) => state.players[state.currentIndex];
+function addHistory(state, entry) {
+  return { ...state, history: [...state.history, { ...entry, id: state.history.length + 1, turn: state.turn }] };
 }
-var potOf = (bank, game) => bank.stake * game.players.length;
-function placeStakes(bank, ids, stake, refill = (id) => id !== "player") {
-  const chips = { ...bank.chips };
-  for (const id of ids) {
-    if (refill(id) && (chips[id] ?? 0) < stake) chips[id] = bank.start;
-    chips[id] = (chips[id] ?? bank.start) - stake;
-  }
-  return { ...bank, chips, stake, lastChange: {} };
+function cardPoints(card) {
+  if (card.joker) return 0;
+  return card.rank === 1 ? 10 : Math.min(card.rank, 10);
 }
-var count = (record, id, key) => {
-  const old = record[id] ?? { win: 0, loss: 0 };
-  return { ...record, [id]: { ...old, [key]: old[key] + 1 } };
-};
-function settle(bank, game) {
-  if (game.status !== "finished") return bank;
-  const winner = game.winnerIds[0] ?? null;
-  const pot = potOf(bank, game);
-  const chips = { ...bank.chips };
-  const lastChange = {};
-  let { record } = bank;
-  for (const { id } of game.players) {
-    const paid = winner === null ? bank.stake : id === winner ? pot : 0;
-    chips[id] = (chips[id] ?? 0) + paid;
-    lastChange[id] = paid - bank.stake;
-    if (winner !== null) record = count(record, id, id === winner ? "win" : "loss");
+var handPoints = (hand) => hand.reduce((sum, c) => sum + cardPoints(c), 0);
+var isKorslet = (player) => player.status === "dead" && !player.hasOpened;
+function checkWinner(state, now = Date.now()) {
+  if (state.status !== "playing") return state;
+  const winner = state.players.find((p) => p.status === "playing" && p.hand.length === 0);
+  return winner ? finish(state, [winner], "Song! Seluruh kartu habis", now, "song") : state;
+}
+function finish(state, winners, text, now, winKind) {
+  const ids = winners.map((w) => w.id);
+  let next = {
+    ...state,
+    status: "finished",
+    winnerIds: ids,
+    winKind,
+    players: state.players.map((p) => ids.includes(p.id) ? { ...p, status: "winner" } : p)
+  };
+  if (!ids.length) next = addHistory(next, { at: now, kind: "draw", playerId: null, slots: [], text });
+  for (const id of ids) next = addHistory(next, { at: now, kind: "win", playerId: id, slots: [], text });
+  return next;
+}
+function nextTurn(state, now = Date.now()) {
+  if (state.status !== "playing") return state;
+  const n = state.players.length;
+  for (let step = 1; step <= n; step++) {
+    const index = (state.currentIndex + step) % n;
+    if (state.players[index].status === "playing") return { ...state, currentIndex: index, turn: state.turn + 1 };
   }
-  return { ...bank, chips, record, lastChange, stake: 0, lastWinnerId: winner ?? bank.lastWinnerId };
+  const ranked = state.players.filter((p) => p.hasOpened).sort((a, b) => handPoints(a.hand) - handPoints(b.hand) || (b.deathOrder ?? 0) - (a.deathOrder ?? 0));
+  if (!ranked.length) return finish(state, [], "Semua pemain korslet, tidak ada pemenang", now);
+  const [winner, second] = ranked;
+  const least = handPoints(winner.hand);
+  const tie = second && handPoints(second.hand) === least;
+  return finish(state, [winner], `Menang: ${tie ? `poin sama (${least}), tetapi mati belakangan` : `poin sisa kartu terkecil (${least})`}`, now, "poin");
+}
+function markPlayerDead(state, playerId, now = Date.now()) {
+  const player = state.players.find((p) => p.id === playerId);
+  if (state.status !== "playing" || !player || player.status !== "playing") return state;
+  const deathOrder = state.players.filter((p) => p.status === "dead").length + 1;
+  const next = {
+    ...state,
+    players: state.players.map((p) => p.id === playerId ? { ...p, status: "dead", deathOrder } : p)
+  };
+  const text = player.hasOpened ? "Mati: tidak ada langkah valid" : "Korslet: tidak punya Seri pembuka, langsung hangus";
+  return addHistory(next, { at: now, kind: "dead", playerId, slots: [], text });
 }
 
-// src/online/protocol.ts
-var CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-var CODE_LENGTH = 5;
-var cleanCode = (text) => [...text.toUpperCase()].filter((c) => CODE_ALPHABET.includes(c)).join("").slice(0, CODE_LENGTH);
+// src/engine/bank.ts
+var RB = 1e3;
+var rb = (...n) => n.map((x) => x * RB);
+var BETS = {
+  standar: { name: "Standar", loss: { 4: rb(5, 10, 15), 5: rb(5, 10, 15, 20) }, song: 25 * RB },
+  tinggi: { name: "Tinggi", loss: { 4: rb(10, 20, 30), 5: rb(5, 10, 20, 30) }, song: 25 * RB },
+  santai: { name: "Santai", loss: { 4: rb(1, 2, 3), 5: rb(1, 2, 3, 4) }, song: 5 * RB },
+  rata: { name: "Rata", loss: { 4: rb(10, 10, 10), 5: rb(10, 10, 10, 10) }, song: 25 * RB },
+  sultan: { name: "Sultan", loss: { 4: rb(20, 40, 60), 5: rb(20, 40, 60, 80) }, song: 100 * RB }
+};
+var SPADE_FEES = [0, 5 * RB, 10 * RB];
+var doubleSpade = (fee) => fee ? fee * 2 + 5 * RB : 0;
+var JOKER_FEE = 5 * RB;
+var SAVINGS_FEE = 5 * RB;
+var DEFAULT_STAKES = { betId: "standar", spadeFee: 5 * RB, savings: false };
+var START_OPTIONS = rb(100, 200, 500, 1e3);
+var START_MIN = 10 * RB;
+var START_MAX = 1e5 * RB;
+var SAVINGS = "tabungan";
+var MAX_MATCHES = 50;
+var ALL_IDS = ["player", "ai1", "ai2", "ai3", "ai4"];
+function createBank(start, ids = ALL_IDS) {
+  return { start, chips: Object.fromEntries(ids.map((id) => [id, start])), record: {}, savings: 0, matches: [], matchCount: 0, nextStarterId: null };
+}
+function refill(bank, ids) {
+  const chips = { ...bank.chips };
+  for (const id of ids) if ((chips[id] ?? 0) <= 0) chips[id] = bank.start;
+  return { ...bank, chips };
+}
+function standings(game) {
+  const rank = (p) => game.winnerIds.includes(p.id) ? 0 : p.hasOpened ? 1 : 2;
+  return [...game.players].sort(
+    (a, b) => rank(a) - rank(b) || handPoints(a.hand) - handPoints(b.hand) || (b.deathOrder ?? 0) - (a.deathOrder ?? 0)
+  );
+}
+function ledger(game, savingsBefore) {
+  const { stakes } = game;
+  const out = [];
+  const othersPay = (kind, to, amount) => {
+    for (const p of game.players) if (p.id !== to && amount) out.push({ kind, from: p.id, to, amount });
+  };
+  for (const h of game.history) {
+    const spades = h.slots.filter((s) => !s.card.joker && s.card.suit === "S" && s.card.rank === 1).length;
+    if (h.playerId && spades) othersPay("as", h.playerId, spades === 2 ? doubleSpade(stakes.spadeFee) : stakes.spadeFee);
+  }
+  let savings = savingsBefore;
+  if (stakes.savings) {
+    for (const p of game.players) {
+      if (p.deathOrder === void 0) continue;
+      out.push({ kind: "nabung", from: p.id, to: SAVINGS, amount: SAVINGS_FEE });
+      savings += SAVINGS_FEE;
+    }
+  }
+  const winner = game.winnerIds[0];
+  if (game.status !== "finished" || !winner) return out;
+  const bet = BETS[stakes.betId];
+  if (game.winKind === "poin") {
+    standings(game).slice(1).forEach((p, i) => out.push({ kind: "kalah", from: p.id, to: winner, amount: bet.loss[game.playerCount][i], place: i + 2 }));
+    return out;
+  }
+  othersPay("song", winner, bet.song);
+  if (game.winKind === "song") {
+    const last = game.history.findLast((h) => h.playerId === winner && (h.slots.length > 0 || h.discarded));
+    const jokers = (last?.slots.filter((s) => s.card.joker).length ?? 0) + (last?.discarded?.length ?? 0);
+    othersPay("jokerSong", winner, jokers * JOKER_FEE);
+  }
+  for (const p of game.players) {
+    const held = p.hand.filter((c) => c.joker).length;
+    if (p.id !== winner && held) out.push({ kind: "jokerTangan", from: p.id, to: winner, amount: held * JOKER_FEE });
+  }
+  if (savings) out.push({ kind: "tabungan", from: SAVINGS, to: winner, amount: savings });
+  return out;
+}
+var deltaOf = (entries, id) => entries.reduce((sum, e) => sum + (e.to === id ? e.amount : 0) - (e.from === id ? e.amount : 0), 0);
+function itemsFor(entries, id, nameOf) {
+  const paid = {
+    as: (e) => `As sekop ${nameOf(e.to)}`,
+    nabung: () => "Masuk tabungan",
+    tabungan: () => "Tabungan",
+    kalah: (e) => `Kalah urutan ${e.place}`,
+    song: (e) => `${nameOf(e.to)} song`,
+    jokerSong: () => "Lawan song pakai Joker",
+    jokerTangan: () => "Joker masih di tangan"
+  };
+  const received = {
+    as: "Bonus As sekop",
+    nabung: "",
+    tabungan: "Dapat tabungan",
+    kalah: "Bayaran bet",
+    song: "Bayaran song",
+    jokerSong: "Song pakai Joker",
+    jokerTangan: "Joker di tangan lawan"
+  };
+  const sums = /* @__PURE__ */ new Map();
+  for (const e of entries) {
+    if (e.from !== id && e.to !== id) continue;
+    const text = e.to === id ? received[e.kind] : paid[e.kind](e);
+    sums.set(text, (sums.get(text) ?? 0) + (e.to === id ? e.amount : -e.amount));
+  }
+  return [...sums].map(([text, amount]) => ({ text, amount }));
+}
+function close(bank, game, entries, result, now) {
+  const nameOf = (id) => game.players.find((p) => p.id === id)?.name ?? "";
+  const winnerId = game.winnerIds[0] ?? null;
+  const chips = { ...bank.chips };
+  const record = { ...bank.record };
+  const rows = standings(game).map((p, i) => {
+    const delta = deltaOf(entries, p.id);
+    chips[p.id] = (chips[p.id] ?? 0) + delta;
+    const old = record[p.id] ?? { win: 0, loss: 0 };
+    if (winnerId) record[p.id] = p.id === winnerId ? { ...old, win: old.win + 1 } : { ...old, loss: old.loss + 1 };
+    return { id: p.id, name: p.name, place: i + 1, points: handPoints(p.hand), korslet: isKorslet(p), delta, items: itemsFor(entries, p.id, nameOf) };
+  });
+  const savings = bank.savings + deltaOf(entries, SAVINGS);
+  const match = { no: bank.matchCount + 1, gameId: game.startedAt, at: now, result, winnerId, rows, savings };
+  const at = game.players.findIndex((p) => p.id === winnerId);
+  return {
+    ...bank,
+    chips,
+    record,
+    savings,
+    matches: [match, ...bank.matches].slice(0, MAX_MATCHES),
+    matchCount: match.no,
+    nextStarterId: at < 0 ? bank.nextStarterId : game.players[(at + 1) % game.players.length].id
+  };
+}
+function settle(bank, game, now = Date.now()) {
+  if (game.status !== "finished") return bank;
+  return close(bank, game, ledger(game, bank.savings), game.winKind ?? "draw", now);
+}
 
 // src/engine/rules.ts
-var TOTAL_CARDS = 109;
-var TOTAL_JOKERS = 5;
-var JOKERS_PER_DECK = { 1: 2, 2: 3 };
+var STANDARD_CARDS = 104;
+var MAX_JOKERS = 5;
+var MIN_JOKERS_SONG_TANGAN = 2;
 var HAND_SIZE = { 4: 22, 5: 20 };
 var DEFAULT_RULES = {
+  jokerCount: 5,
   minComboSize: 3,
   maxNewCombo: 5,
   maxSambung: 2,
@@ -59,10 +204,15 @@ var DEFAULT_RULES = {
   firstPlayer: "random"
 };
 
+// src/online/protocol.ts
+var CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+var CODE_LENGTH = 5;
+var cleanCode = (text) => [...text.toUpperCase()].filter((c) => CODE_ALPHABET.includes(c)).join("").slice(0, CODE_LENGTH);
+
 // src/engine/deck.ts
 var SUITS = ["S", "H", "C", "D"];
 var RANKS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
-function createDeck() {
+function createDeck(jokerCount = MAX_JOKERS) {
   const cards = [];
   for (const deck of [1, 2]) {
     for (const suit of SUITS) {
@@ -70,11 +220,11 @@ function createDeck() {
         cards.push({ id: `D${deck}-${suit}-${rank}`, deck, joker: false, suit, rank });
       }
     }
-    for (let i = 1; i <= JOKERS_PER_DECK[deck]; i++) {
+    for (let i = 1; i <= (deck === 1 ? Math.floor : Math.ceil)(jokerCount / 2); i++) {
       cards.push({ id: `D${deck}-JOKER-${i}`, deck, joker: true });
     }
   }
-  assertFullDeck(cards);
+  assertFullDeck(cards, jokerCount);
   return cards;
 }
 function shuffleDeck(cards, random = Math.random) {
@@ -85,17 +235,18 @@ function shuffleDeck(cards, random = Math.random) {
   }
   return out;
 }
-function dealCards(deck, playerCount) {
-  assertFullDeck(deck);
+function dealCards(deck, playerCount, jokerCount = MAX_JOKERS) {
+  assertFullDeck(deck, jokerCount);
   const dealt = HAND_SIZE[playerCount] * playerCount;
   const hands = Array.from({ length: playerCount }, () => []);
   for (let i = 0; i < dealt; i++) hands[i % playerCount].push(deck[i]);
   return { hands, reserve: deck.slice(dealt) };
 }
-function assertFullDeck(cards) {
+function assertFullDeck(cards, jokerCount = MAX_JOKERS) {
+  const total = STANDARD_CARDS + jokerCount;
   const ids = new Set(cards.map((c) => c.id));
   const jokers = cards.filter((c) => c.joker).length;
-  if (cards.length !== TOTAL_CARDS || ids.size !== TOTAL_CARDS || jokers !== TOTAL_JOKERS) {
+  if (cards.length !== total || ids.size !== total || jokers !== jokerCount) {
     throw new Error(`Deck tidak valid: ${cards.length} kartu, ${ids.size} ID unik, ${jokers} Joker.`);
   }
 }
@@ -167,12 +318,12 @@ function explainSeri(natural) {
   return "Urutan kartu Seri harus berurutan tanpa celah.";
 }
 function pokSlots(cards, rank, existing) {
-  const count2 = { S: 0, H: 0, C: 0, D: 0 };
-  for (const s of existing) count2[s.asSuit]++;
+  const count = { S: 0, H: 0, C: 0, D: 0 };
+  for (const s of existing) count[s.asSuit]++;
   const ordered = [...cards].sort((a, b) => Number(a.joker) - Number(b.joker));
   return ordered.map((card, i) => {
-    const suit = card.joker ? SUITS.reduce((best, s) => count2[s] < count2[best] ? s : best) : card.suit;
-    count2[suit]++;
+    const suit = card.joker ? SUITS.reduce((best, s) => count[s] < count[best] ? s : best) : card.suit;
+    count[suit]++;
     return { card, asSuit: suit, asRank: rank, pos: existing.length + i + 1 };
   });
 }
@@ -257,64 +408,11 @@ function validateMove(state, playerId, move) {
   return slots ? { ok: true, slots } : fail("Posisi Joker yang dipilih tidak valid.");
 }
 
-// src/engine/turnManager.ts
-var currentPlayer = (state) => state.players[state.currentIndex];
-function addHistory(state, entry) {
-  return { ...state, history: [...state.history, { ...entry, id: state.history.length + 1, turn: state.turn }] };
-}
-function cardPoints(card) {
-  if (card.joker) return 0;
-  return card.rank === 1 ? 10 : Math.min(card.rank, 10);
-}
-var handPoints = (hand) => hand.reduce((sum, c) => sum + cardPoints(c), 0);
-function checkWinner(state, now = Date.now()) {
-  if (state.status !== "playing") return state;
-  const winner = state.players.find((p) => p.status === "playing" && p.hand.length === 0);
-  return winner ? finish(state, [winner], "Menang: seluruh kartu habis", now) : state;
-}
-function finish(state, winners, text, now) {
-  const ids = winners.map((w) => w.id);
-  let next = {
-    ...state,
-    status: "finished",
-    winnerIds: ids,
-    players: state.players.map((p) => ids.includes(p.id) ? { ...p, status: "winner" } : p)
-  };
-  if (!ids.length) next = addHistory(next, { at: now, kind: "draw", playerId: null, slots: [], text });
-  for (const id of ids) next = addHistory(next, { at: now, kind: "win", playerId: id, slots: [], text });
-  return next;
-}
-function nextTurn(state, now = Date.now()) {
-  if (state.status !== "playing") return state;
-  const n = state.players.length;
-  for (let step = 1; step <= n; step++) {
-    const index = (state.currentIndex + step) % n;
-    if (state.players[index].status === "playing") return { ...state, currentIndex: index, turn: state.turn + 1 };
-  }
-  const ranked = state.players.filter((p) => p.hasOpened).sort((a, b) => handPoints(a.hand) - handPoints(b.hand) || (b.deathOrder ?? 0) - (a.deathOrder ?? 0));
-  if (!ranked.length) return finish(state, [], "Semua pemain korslet, tidak ada pemenang", now);
-  const [winner, second] = ranked;
-  const least = handPoints(winner.hand);
-  const tie = second && handPoints(second.hand) === least;
-  return finish(state, [winner], `Menang: ${tie ? `poin sama (${least}), tetapi mati belakangan` : `poin sisa kartu terkecil (${least})`}`, now);
-}
-function markPlayerDead(state, playerId, now = Date.now()) {
-  const player = state.players.find((p) => p.id === playerId);
-  if (state.status !== "playing" || !player || player.status !== "playing") return state;
-  const deathOrder = state.players.filter((p) => p.status === "dead").length + 1;
-  const next = {
-    ...state,
-    players: state.players.map((p) => p.id === playerId ? { ...p, status: "dead", deathOrder } : p)
-  };
-  const text = player.hasOpened ? "Mati: tidak ada langkah valid" : "Korslet: tidak punya Seri pembuka, langsung hangus";
-  return addHistory(next, { at: now, kind: "dead", playerId, slots: [], text });
-}
-
 // src/engine/gameEngine.ts
 var HUMAN_ID = "player";
 function createGame(playerCount, rules = {}, random = Math.random, now = Date.now(), extra = {}) {
   const config = { ...DEFAULT_RULES, ...rules };
-  const { hands, reserve } = dealCards(shuffleDeck(createDeck(), random), playerCount);
+  const { hands, reserve } = dealCards(shuffleDeck(createDeck(config.jokerCount), random), playerCount, config.jokerCount);
   const players = hands.map((hand, i) => ({
     id: i === 0 ? HUMAN_ID : `ai${i}`,
     name: extra.names?.[i === 0 ? HUMAN_ID : `ai${i}`] || (i === 0 ? "Player" : `AI ${i}`),
@@ -339,10 +437,25 @@ function createGame(playerCount, rules = {}, random = Math.random, now = Date.no
     turn: 1,
     status: "playing",
     winnerIds: [],
+    stakes: extra.stakes ?? DEFAULT_STAKES,
     startedAt: now
   };
   const text = `${hands[0].length} kartu per pemain, ${reserve.length} kartu cadangan. ${players[currentIndex].name} mulai.`;
-  return addHistory(state, { at: now, kind: "start", playerId: null, slots: [], text });
+  return checkSongTangan(addHistory(state, { at: now, kind: "start", playerId: null, slots: [], text }), now);
+}
+function songTangan(hand, jokerCount) {
+  if (jokerCount >= MIN_JOKERS_SONG_TANGAN && hand.filter((c) => c.joker).length === jokerCount) return `memegang semua ${jokerCount} Joker`;
+  const rank = RANKS.find((r) => hand.filter((c) => !c.joker && c.rank === r).length === 8);
+  return rank ? `memegang 8 kartu ${{ 1: "As", 11: "J", 12: "Q", 13: "K" }[rank] ?? rank}` : null;
+}
+function checkSongTangan(state, now = Date.now()) {
+  const n = state.players.length;
+  for (let step = 0; step < n; step++) {
+    const player = state.players[(state.currentIndex + step) % n];
+    const reason = songTangan(player.hand, state.rules.jokerCount);
+    if (reason) return finish(state, [player], `Song tangan: ${reason}`, now, "songTangan");
+  }
+  return state;
 }
 function placeOnTable(combos, move, playerId, turn) {
   if (move.kind === "buang") return combos;
@@ -540,7 +653,7 @@ var Room = class {
   constructor(code, options) {
     this.code = code;
     this.options = options;
-    this.bank = createBank(options.start);
+    this.bank = createBank(options.start, Array.from({ length: options.playerCount }, (_, i) => `s${i}`));
     this.seats = Array.from({ length: options.playerCount }, (_, i) => ({
       id: `s${i}`,
       name: "",
@@ -550,7 +663,6 @@ var Room = class {
       listeners: /* @__PURE__ */ new Set(),
       awaySince: 0
     }));
-    this.bank = { ...this.bank, chips: Object.fromEntries(this.seats.map((s) => [s.id, options.start])) };
   }
   code;
   options;
@@ -584,7 +696,7 @@ var Room = class {
   }
   resetChips(seat) {
     const { [seat.id]: _gone, ...record } = this.bank.record;
-    this.bank = { ...this.bank, record, chips: { ...this.bank.chips, [seat.id]: this.bank.start - this.bank.stake } };
+    this.bank = { ...this.bank, record, chips: { ...this.bank.chips, [seat.id]: this.bank.start } };
   }
   applyProfile(seat, profile) {
     const taken = new Set(this.seats.filter((s) => s !== seat && s.kind !== "empty").map((s) => s.name));
@@ -634,12 +746,14 @@ var Room = class {
   }
   start() {
     for (const seat of this.seats) if (seat.kind === "empty") this.toAI(seat);
-    const stake = stakeOptions(this.options.start)[this.options.stakeIndex];
-    this.game = createGame(this.options.playerCount, {}, Math.random, Date.now(), {
+    this.bank = refill(this.bank, this.seats.map((s) => s.id));
+    const { playerCount, jokerCount, stakes } = this.options;
+    this.game = createGame(playerCount, { jokerCount }, Math.random, Date.now(), {
       seats: this.seats.map((s) => ({ id: s.id, name: s.name, isHuman: s.kind === "human" })),
-      starterId: this.bank.lastWinnerId
+      starterId: this.bank.nextStarterId,
+      stakes
     });
-    this.bank = placeStakes(this.bank, this.seats.map((s) => s.id), stake, () => true);
+    this.bank = settle(this.bank, this.game);
   }
   move(seat, move) {
     if (!this.game) return fail2("Permainan belum dimulai.");
@@ -785,14 +899,14 @@ var Room = class {
         ...this.bank,
         chips: keys(this.bank.chips),
         record: keys(this.bank.record),
-        lastChange: keys(this.bank.lastChange),
-        lastWinnerId: this.bank.lastWinnerId && id(this.bank.lastWinnerId)
+        nextStarterId: this.bank.nextStarterId && id(this.bank.nextStarterId),
+        matches: this.bank.matches.map((m) => ({ ...m, winnerId: m.winnerId && id(m.winnerId), rows: m.rows.map((r) => ({ ...r, id: id(r.id) })) }))
       },
       remainingMs: activeHuman && due !== null && this.options.turnLimit ? Math.max(0, due - Date.now()) : null
     };
   }
 };
-var hide = (count2, owner) => Array.from({ length: count2 }, (_, i) => ({ id: `tertutup-${owner}-${i}`, deck: 1, joker: true }));
+var hide = (count, owner) => Array.from({ length: count }, (_, i) => ({ id: `tertutup-${owner}-${i}`, deck: 1, joker: true }));
 
 // server/index.ts
 var PORT = Number(process.env.PORT) || 3e3;
@@ -812,15 +926,23 @@ function readProfile(v) {
   const name = typeof o.name === "string" ? o.name.replace(/[\p{C}]/gu, "").trim().slice(0, 12) : "";
   return { name, avatar: Number.isInteger(o.avatar) && o.avatar >= 0 && o.avatar < 8 ? o.avatar : 0 };
 }
+function readStakes(v) {
+  if (!isObject(v)) return null;
+  const { betId, spadeFee, savings } = v;
+  if (typeof betId !== "string" || !Object.hasOwn(BETS, betId)) return null;
+  if (!SPADE_FEES.some((f) => f === spadeFee) || typeof savings !== "boolean") return null;
+  return { betId, spadeFee, savings };
+}
 function readOptions(v) {
   if (!isObject(v)) return null;
-  const { playerCount, start, stakeIndex, difficulty, turnLimit } = v;
+  const { playerCount, start, jokerCount, difficulty, turnLimit } = v;
+  const stakes = readStakes(v.stakes);
   if (playerCount !== 4 && playerCount !== 5) return null;
   if (!Number.isInteger(start) || start < START_MIN || start > START_MAX) return null;
-  if (!Number.isInteger(stakeIndex) || stakeOptions(start)[stakeIndex] === void 0) return null;
+  if (!Number.isInteger(jokerCount) || jokerCount < 0 || jokerCount > MAX_JOKERS || !stakes) return null;
   if (difficulty !== "easy" && difficulty !== "medium" && difficulty !== "hard") return null;
   if (turnLimit !== 15 && turnLimit !== 30 && turnLimit !== 60) return null;
-  return { playerCount, start, stakeIndex, difficulty, turnLimit };
+  return { playerCount, start, jokerCount, stakes, difficulty, turnLimit };
 }
 function readMove(v) {
   if (!isObject(v)) return null;
