@@ -398,7 +398,7 @@ function validateSambung(combo, cards, table = [], rules = DEFAULT_RULES) {
   if (!layouts.length && blocked) return fail(pokBlockMessage(blocked));
   return layouts.length ? { ok: true, layouts } : fail("Kartu harus berurutan dan menyambung ke satu ujung Seri.");
 }
-var validateBuang = (cards) => cards.length === 1 && cards[0].joker ? { ok: true, slots: [] } : fail("Hanya Joker yang boleh dibuang, satu per giliran.");
+var validateBuang = (cards, hand) => cards.length > 0 && cards.every((c) => c.joker) && (cards.length === 1 || hand.every((c) => c.joker)) ? { ok: true, slots: [] } : fail("Joker dibuang satu per giliran, kecuali kartumu tinggal Joker semua.");
 function validateOpening(cards, rules = DEFAULT_RULES) {
   const seri = validateSeri(cards, rules);
   return seri.ok ? seri : fail(`Langkah pertamamu wajib membuka dengan Seri. ${seri.error}`);
@@ -430,7 +430,7 @@ function validateMove(state, playerId, move) {
   } else if (move.kind === "seri") {
     check = validateSeri(cards, state.rules);
   } else if (move.kind === "buang") {
-    return validateBuang(cards);
+    return validateBuang(cards, player.hand);
   } else if (move.kind === "pok") {
     check = validatePok(cards, state.rules);
   } else {
@@ -518,7 +518,7 @@ function executeMove(state, playerId, move, now = Date.now()) {
       discards: [...state.discards, ...discarded],
       players: state.players.map((p) => p.id === playerId ? { ...p, hand: p.hand.filter((c) => !used.has(c.id)) } : p)
     };
-    next2 = addHistory(next2, { at: now, kind: "buang", playerId, slots: [], discarded, text: "Membuang Joker" });
+    next2 = addHistory(next2, { at: now, kind: "buang", playerId, slots: [], discarded, text: discarded.length > 1 ? `Membuang ${discarded.length} Joker` : "Membuang Joker" });
     return { ok: true, state: nextTurn(checkWinner(next2, now), now) };
   }
   const combos = placeOnTable(state.combos, { ...move, slots }, playerId, state.turn);
@@ -577,7 +577,10 @@ function getLegalMoves(state, player) {
     }
   }
   if (!player.hasOpened) return moves;
-  if (jokers.length) moves.push({ kind: "buang", slots: [], cardIds: [jokers[0].id], layoutKey: "buang" });
+  if (jokers.length) {
+    const thrown = natural.length ? jokers.slice(0, 1) : jokers;
+    moves.push({ kind: "buang", slots: [], cardIds: thrown.map((c) => c.id), layoutKey: "buang" });
+  }
   for (const rank of RANKS) {
     for (const subset of subsets(natural.filter((c) => c.rank === rank))) {
       if (!subset.length) continue;
@@ -621,7 +624,7 @@ function subsets(items) {
 // src/engine/aiPlayer.ts
 var WEIGHT = { CARDS: 3, LEFTOVER: 10, JOKER: 8, OPEN_ENDS: 1, POINTS: 0.5 };
 var MAX_CANDIDATES = 60;
-var jokersIn = (m) => m.kind === "buang" ? 1 : m.slots.filter((s) => s.card.joker).length;
+var jokersIn = (m) => m.kind === "buang" ? m.cardIds.length : m.slots.filter((s) => s.card.joker).length;
 var quickScore = (m) => m.cardIds.length * WEIGHT.CARDS - jokersIn(m) * WEIGHT.JOKER;
 var biggest = (moves) => moves.reduce((a, b) => quickScore(b) > quickScore(a) ? b : a);
 var without = (hand, m) => hand.filter((c) => !m.cardIds.includes(c.id));
