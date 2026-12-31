@@ -1,8 +1,84 @@
 // server/index.ts
 import { randomBytes, randomInt } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { createServer } from "node:http";
-import { fileURLToPath } from "node:url";
+import { existsSync, readdirSync as readdirSync2, readFileSync as readFileSync2 } from "node:fs";
+
+// server/store.ts
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+// src/engine/rules.ts
+var STANDARD_CARDS = 104;
+var MAX_JOKERS = 5;
+var MIN_JOKERS_SONG_TANGAN = 2;
+var HAND_SIZE = { 4: 22, 5: 20 };
+var DEFAULT_RULES = {
+  jokerCount: 5,
+  minComboSize: 3,
+  maxNewCombo: 5,
+  maxSambung: 2,
+  minNaturalCards: 1,
+  firstPlayer: "random"
+};
+
+// src/engine/deck.ts
+var SUITS = ["S", "H", "C", "D"];
+var RANKS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+function createDeck(jokerCount = MAX_JOKERS) {
+  const cards = [];
+  for (const deck of [1, 2]) {
+    for (const suit of SUITS) {
+      for (const rank of RANKS) {
+        cards.push({ id: `D${deck}-${suit}-${rank}`, deck, joker: false, suit, rank });
+      }
+    }
+    for (let i = 1; i <= (deck === 1 ? Math.floor : Math.ceil)(jokerCount / 2); i++) {
+      cards.push({ id: `D${deck}-JOKER-${i}`, deck, joker: true });
+    }
+  }
+  assertFullDeck(cards, jokerCount);
+  return cards;
+}
+function shuffleDeck(cards, random = Math.random) {
+  const out = [...cards];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+function dealCards(deck, playerCount, jokerCount = MAX_JOKERS) {
+  assertFullDeck(deck, jokerCount);
+  const dealt = HAND_SIZE[playerCount] * playerCount;
+  const hands = Array.from({ length: playerCount }, () => []);
+  for (let i = 0; i < dealt; i++) hands[i % playerCount].push(deck[i]);
+  return { hands, reserve: deck.slice(dealt) };
+}
+function assertFullDeck(cards, jokerCount = MAX_JOKERS) {
+  const total = STANDARD_CARDS + jokerCount;
+  const ids = new Set(cards.map((c) => c.id));
+  const jokers = cards.filter((c) => c.joker).length;
+  if (cards.length !== total || ids.size !== total || jokers !== jokerCount) {
+    throw new Error(`Deck tidak valid: ${cards.length} kartu, ${ids.size} ID unik, ${jokers} Joker.`);
+  }
+}
+
+// src/engine/badges.ts
+function earnedBadges(matches, id, songs) {
+  const mine = matches.filter((m) => m.result !== "keluar").map((m) => ({ match: m, row: m.rows.find((r) => r.id === id) })).filter((x) => x.row !== void 0);
+  const streak = (test) => mine.length >= 3 && mine.slice(0, 3).every(test);
+  const [last] = mine;
+  if (!last) return [];
+  const out = [];
+  if (streak((x) => x.row.korslet)) out.push("korslet3");
+  if (streak((x) => x.match.winnerId === id)) out.push("menang3");
+  if (streak((x) => x.match.winnerId !== null && x.row.place === 2 && !x.row.korslet)) out.push("nyaris3");
+  if (songs >= 5) out.push("song5");
+  if (last.match.winnerId === id && last.match.result === "songTangan") out.push("songTangan");
+  if (last.row.delta >= 1e5) out.push("panen");
+  if (last.row.delta <= -5e4) out.push("jebol");
+  if (last.row.items.some((i) => i.text === "Dapat tabungan" && i.amount >= 5e4)) out.push("tabungan");
+  return out;
+}
 
 // src/engine/turnManager.ts
 var currentPlayer = (state) => state.players[state.currentIndex];
@@ -169,18 +245,37 @@ function close(bank, game, entries, result, now) {
     const delta = deltaOf(entries, p.id);
     chips[p.id] = (chips[p.id] ?? 0) + delta;
     const old = record[p.id] ?? { win: 0, loss: 0 };
-    if (winnerId) record[p.id] = p.id === winnerId ? { ...old, win: old.win + 1 } : { ...old, loss: old.loss + 1 };
+    if (result !== "keluar") {
+      const won = p.id === winnerId;
+      record[p.id] = {
+        win: old.win + (won ? 1 : 0),
+        loss: old.loss + (winnerId && !won ? 1 : 0),
+        song: (old.song ?? 0) + (won && result !== "poin" ? 1 : 0),
+        korslet: (old.korslet ?? 0) + (isKorslet(p) ? 1 : 0)
+      };
+    }
     return { id: p.id, name: p.name, place: i + 1, points: handPoints(p.hand), korslet: isKorslet(p), delta, items: itemsFor(entries, p.id, nameOf) };
   });
   const savings = bank.savings + deltaOf(entries, SAVINGS);
   const match = { no: bank.matchCount + 1, gameId: game.startedAt, at: now, result, winnerId, rows, savings };
+  const matches = [match, ...bank.matches].slice(0, MAX_MATCHES);
+  const badges = { ...bank.badges };
+  match.badges = [];
+  for (const { id } of rows) {
+    const own = matches.filter((m) => m.no > (bank.since?.[id] ?? 0));
+    const fresh = earnedBadges(own, id, record[id]?.song ?? 0).filter((b) => !badges[id]?.includes(b));
+    if (!fresh.length) continue;
+    badges[id] = [...badges[id] ?? [], ...fresh];
+    match.badges.push(...fresh.map((badge) => ({ id, badge })));
+  }
   const at = game.players.findIndex((p) => p.id === winnerId);
   return {
     ...bank,
     chips,
     record,
     savings,
-    matches: [match, ...bank.matches].slice(0, MAX_MATCHES),
+    badges,
+    matches,
     matchCount: match.no,
     nextStarterId: at < 0 ? bank.nextStarterId : game.players[(at + 1) % game.players.length].id
   };
@@ -188,67 +283,6 @@ function close(bank, game, entries, result, now) {
 function settle(bank, game, now = Date.now()) {
   if (game.status !== "finished") return bank;
   return close(bank, game, ledger(game, bank.savings), game.winKind ?? "draw", now);
-}
-
-// src/engine/rules.ts
-var STANDARD_CARDS = 104;
-var MAX_JOKERS = 5;
-var MIN_JOKERS_SONG_TANGAN = 2;
-var HAND_SIZE = { 4: 22, 5: 20 };
-var DEFAULT_RULES = {
-  jokerCount: 5,
-  minComboSize: 3,
-  maxNewCombo: 5,
-  maxSambung: 2,
-  minNaturalCards: 1,
-  firstPlayer: "random"
-};
-
-// src/online/protocol.ts
-var CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-var CODE_LENGTH = 5;
-var cleanCode = (text) => [...text.toUpperCase()].filter((c) => CODE_ALPHABET.includes(c)).join("").slice(0, CODE_LENGTH);
-
-// src/engine/deck.ts
-var SUITS = ["S", "H", "C", "D"];
-var RANKS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
-function createDeck(jokerCount = MAX_JOKERS) {
-  const cards = [];
-  for (const deck of [1, 2]) {
-    for (const suit of SUITS) {
-      for (const rank of RANKS) {
-        cards.push({ id: `D${deck}-${suit}-${rank}`, deck, joker: false, suit, rank });
-      }
-    }
-    for (let i = 1; i <= (deck === 1 ? Math.floor : Math.ceil)(jokerCount / 2); i++) {
-      cards.push({ id: `D${deck}-JOKER-${i}`, deck, joker: true });
-    }
-  }
-  assertFullDeck(cards, jokerCount);
-  return cards;
-}
-function shuffleDeck(cards, random = Math.random) {
-  const out = [...cards];
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(random() * (i + 1));
-    [out[i], out[j]] = [out[j], out[i]];
-  }
-  return out;
-}
-function dealCards(deck, playerCount, jokerCount = MAX_JOKERS) {
-  assertFullDeck(deck, jokerCount);
-  const dealt = HAND_SIZE[playerCount] * playerCount;
-  const hands = Array.from({ length: playerCount }, () => []);
-  for (let i = 0; i < dealt; i++) hands[i % playerCount].push(deck[i]);
-  return { hands, reserve: deck.slice(dealt) };
-}
-function assertFullDeck(cards, jokerCount = MAX_JOKERS) {
-  const total = STANDARD_CARDS + jokerCount;
-  const ids = new Set(cards.map((c) => c.id));
-  const jokers = cards.filter((c) => c.joker).length;
-  if (cards.length !== total || ids.size !== total || jokers !== jokerCount) {
-    throw new Error(`Deck tidak valid: ${cards.length} kartu, ${ids.size} ID unik, ${jokers} Joker.`);
-  }
 }
 
 // src/engine/validation.ts
@@ -647,9 +681,10 @@ var STUCK_DELAY = 1800 / SPEED;
 var AWAY_DELAY = 8e3 / SPEED;
 var HOST_AWAY = 2e4 / SPEED;
 var LOBBY_AWAY = 6e4 / SPEED;
-var ROOM_IDLE = 10 * 6e4 / SPEED;
+var ROOM_KEEP = 7 * 24 * 36e5;
+var EMOTE_GAP = 1200;
 var fail2 = (error) => ({ ok: false, error });
-var Room = class {
+var Room = class _Room {
   constructor(code, options) {
     this.code = code;
     this.options = options;
@@ -661,7 +696,8 @@ var Room = class {
       token: null,
       kind: "empty",
       listeners: /* @__PURE__ */ new Set(),
-      awaySince: 0
+      awaySince: 0,
+      voices: {}
     }));
   }
   code;
@@ -675,6 +711,26 @@ var Room = class {
   turnStart = 0;
   lastActive = Date.now();
   closed = false;
+  /** Dipanggil setiap ada perubahan yang perlu disimpan. */
+  onChange = () => {
+  };
+  save() {
+    const { code, options, hostId, game, bank, lastActive } = this;
+    return { code, options, hostId, game, bank, lastActive, seats: this.seats.map(({ listeners: _live, voices: _voices, ...seat }) => seat) };
+  }
+  static restore(saved) {
+    const room = new _Room(saved.code, saved.options);
+    const now = Date.now();
+    room.hostId = saved.hostId;
+    room.game = saved.game;
+    room.bank = saved.bank;
+    room.lastActive = saved.lastActive;
+    room.seats = saved.seats.map((seat) => ({ ...seat, listeners: /* @__PURE__ */ new Set(), awaySince: now, voices: {} }));
+    return room;
+  }
+  get idle() {
+    return !this.seats.some((s) => s.listeners.size);
+  }
   get phase() {
     return this.game ? this.game.status : "lobby";
   }
@@ -696,7 +752,9 @@ var Room = class {
   }
   resetChips(seat) {
     const { [seat.id]: _gone, ...record } = this.bank.record;
-    this.bank = { ...this.bank, record, chips: { ...this.bank.chips, [seat.id]: this.bank.start } };
+    const { [seat.id]: _badges, ...badges } = this.bank.badges ?? {};
+    const since = { ...this.bank.since, [seat.id]: this.bank.matchCount };
+    this.bank = { ...this.bank, record, badges, since, chips: { ...this.bank.chips, [seat.id]: this.bank.start } };
   }
   applyProfile(seat, profile) {
     const taken = new Set(this.seats.filter((s) => s !== seat && s.kind !== "empty").map((s) => s.name));
@@ -737,12 +795,42 @@ var Room = class {
       case "profile":
         this.applyProfile(seat, action.profile);
         break;
+      case "emote":
+        return this.emote(seat, action.index);
       case "leave":
         this.leave(seat);
         break;
     }
     this.changed();
     return { ok: true };
+  }
+  /** Besar semua rekaman di meja ini, dalam karakter. */
+  get voiceSize() {
+    return this.seats.reduce((sum, s) => sum + Object.values(s.voices).reduce((n, v) => n + v.clip.length, 0), 0);
+  }
+  setVoice(token, kind, clip) {
+    const seat = this.seatOf(token);
+    if (!seat) return;
+    if (clip) seat.voices[kind] = { id: `${seat.id}-${kind}-${Date.now().toString(36)}`, clip };
+    else delete seat.voices[kind];
+    this.changed();
+  }
+  voice(id) {
+    for (const seat of this.seats) for (const v of Object.values(seat.voices)) if (v.id === id) return v.clip;
+    return null;
+  }
+  emote(seat, index) {
+    const now = Date.now();
+    if (now - (seat.lastEmote ?? 0) < EMOTE_GAP) return fail2("Pelan-pelan, tunggu sebentar.");
+    seat.lastEmote = now;
+    for (const viewer of this.seats) for (const send2 of viewer.listeners) send2({ emote: { from: this.idFor(viewer, seat.id), index } });
+    return { ok: true };
+  }
+  /** ID kursi dari sudut pandang seorang pemain. */
+  idFor(viewer, real) {
+    const n = this.seats.length;
+    const step = (this.seats.findIndex((s) => s.id === real) - this.seats.indexOf(viewer) + n) % n;
+    return step ? `ai${step}` : "player";
   }
   start() {
     for (const seat of this.seats) if (seat.kind === "empty") this.toAI(seat);
@@ -768,6 +856,7 @@ var Room = class {
     if (finished) this.bank = settle(this.bank, next);
   }
   leave(seat) {
+    seat.voices = {};
     seat.listeners.clear();
     if (this.game) this.toAI(seat);
     else Object.assign(seat, { token: null, kind: "empty", name: "" });
@@ -781,6 +870,7 @@ var Room = class {
   close() {
     this.closed = true;
     if (this.timer) clearTimeout(this.timer);
+    this.onChange();
   }
   /** Mendengarkan perubahan. Mengembalikan fungsi untuk berhenti. */
   listen(token, listener) {
@@ -797,6 +887,7 @@ var Room = class {
   }
   /** Dipanggil berkala: merapikan kursi yang ditinggal. */
   sweep(now) {
+    if (this.idle && now - this.lastActive > LOBBY_AWAY) for (const seat of this.seats) seat.voices = {};
     if (this.seats.some((s) => s.listeners.size)) this.lastActive = now;
     const away = (s, limit) => s.kind === "human" && !s.listeners.size && now - s.awaySince > limit;
     let dirty = false;
@@ -819,6 +910,7 @@ var Room = class {
     if (this.closed) return;
     if (this.seats.some((s) => s.listeners.size)) this.lastActive = Date.now();
     this.schedule();
+    this.onChange();
     for (const seat of this.seats) {
       if (!seat.listeners.size) continue;
       const view = this.viewFor(seat);
@@ -859,8 +951,7 @@ var Room = class {
   viewFor(viewer) {
     const n = this.seats.length;
     const at = this.seats.indexOf(viewer);
-    const rename = new Map(this.seats.map((s, i) => [s.id, i === at ? "player" : `ai${(i - at + n) % n}`]));
-    const id = (real) => rename.get(real);
+    const id = (real) => this.idFor(viewer, real);
     const keys = (r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [id(k), v]));
     const rotate = (list) => [...list.slice(at), ...list.slice(0, at)];
     const g = this.game;
@@ -884,7 +975,8 @@ var Room = class {
         avatar: s.avatar,
         kind: s.kind,
         connected: s.listeners.size > 0,
-        isHost: s.id === this.hostId
+        isHost: s.id === this.hostId,
+        voices: Object.fromEntries(Object.entries(s.voices).map(([kind, v]) => [kind, v.id]))
       })),
       game: g && {
         ...g,
@@ -899,8 +991,10 @@ var Room = class {
         ...this.bank,
         chips: keys(this.bank.chips),
         record: keys(this.bank.record),
+        badges: keys(this.bank.badges ?? {}),
+        since: void 0,
         nextStarterId: this.bank.nextStarterId && id(this.bank.nextStarterId),
-        matches: this.bank.matches.map((m) => ({ ...m, winnerId: m.winnerId && id(m.winnerId), rows: m.rows.map((r) => ({ ...r, id: id(r.id) })) }))
+        matches: this.bank.matches.map((m) => ({ ...m, winnerId: m.winnerId && id(m.winnerId), badges: m.badges?.map((b) => ({ ...b, id: id(b.id) })), rows: m.rows.map((r) => ({ ...r, id: id(r.id) })) }))
       },
       remainingMs: activeHuman && due !== null && this.options.turnLimit ? Math.max(0, due - Date.now()) : null
     };
@@ -908,18 +1002,112 @@ var Room = class {
 };
 var hide = (count, owner) => Array.from({ length: count }, (_, i) => ({ id: `tertutup-${owner}-${i}`, deck: 1, joker: true }));
 
+// server/store.ts
+var SAVE_DELAY = 1e3;
+var Store = class {
+  dir = null;
+  dirty = /* @__PURE__ */ new Map();
+  timer = null;
+  constructor(base) {
+    if (!base) return;
+    try {
+      this.dir = join(base, "meja");
+      mkdirSync(this.dir, { recursive: true });
+    } catch (error) {
+      console.error("Folder data tidak bisa dipakai, meja tidak disimpan:", error);
+      this.dir = null;
+    }
+  }
+  load() {
+    const rooms2 = /* @__PURE__ */ new Map();
+    if (!this.dir) return rooms2;
+    for (const file of readdirSync(this.dir).filter((f) => f.endsWith(".json"))) {
+      const path = join(this.dir, file);
+      try {
+        const saved = JSON.parse(readFileSync(path, "utf8"));
+        if (Date.now() - saved.lastActive > ROOM_KEEP) {
+          rmSync(path);
+          continue;
+        }
+        const room = Room.restore(saved);
+        rooms2.set(room.code, room);
+        this.watch(room);
+      } catch (error) {
+        console.error(`Simpanan ${file} rusak, dilewati:`, error);
+      }
+    }
+    console.log(`${rooms2.size} meja dipulihkan dari simpanan`);
+    return rooms2;
+  }
+  watch(room) {
+    if (!this.dir) return;
+    room.onChange = () => {
+      this.dirty.set(room.code, room);
+      this.timer ??= setTimeout(() => this.flush(), SAVE_DELAY);
+    };
+    room.onChange();
+  }
+  /** Ditulis ke berkas sementara dulu, supaya simpanan tidak pernah setengah jadi. */
+  flush() {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    if (!this.dir) return;
+    for (const [code, room] of this.dirty) {
+      const path = join(this.dir, `${code}.json`);
+      try {
+        if (room.closed) rmSync(path, { force: true });
+        else {
+          writeFileSync(`${path}.tmp`, JSON.stringify(room.save()));
+          renameSync(`${path}.tmp`, path);
+        }
+      } catch (error) {
+        console.error(`Gagal menyimpan meja ${code}:`, error);
+      }
+    }
+    this.dirty.clear();
+  }
+};
+
+// server/index.ts
+import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
+
+// src/online/protocol.ts
+var EMOTES = ["\u{1F602}", "\u{1F62D}", "\u{1F525}", "\u{1F44F}", "\u{1F631}", "\u{1F64F}", "Cepetan!", "Hoki kali!", "Wah, korslet!", "Mantap!", "Sabar, mikir", "Lagi dong!"];
+var CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+var CODE_LENGTH = 5;
+var cleanCode = (text) => [...text.toUpperCase()].filter((c) => CODE_ALPHABET.includes(c)).join("").slice(0, CODE_LENGTH);
+
+// src/utils/voice.ts
+var VOICE_KINDS = [
+  { kind: "seri", text: "Seri" },
+  { kind: "pok", text: "Pok" },
+  { kind: "song", text: "Song" },
+  { kind: "mati", text: "Mati" }
+];
+
 // server/index.ts
 var PORT = Number(process.env.PORT) || 3e3;
 var MAX_ROOMS = 300;
 var MAX_BODY = 4096;
-var rooms = /* @__PURE__ */ new Map();
-var page = readFileSync(fileURLToPath(new URL("./index.html", import.meta.url)), "utf8").replace(
+var MAX_CLIP = 9e4;
+var MAX_ALL_CLIPS = 6e7;
+var store = new Store(process.env.DATA_DIR ?? process.env.RAILWAY_VOLUME_MOUNT_PATH);
+var rooms = store.load();
+var page = readFileSync2(fileURLToPath(new URL("./index.html", import.meta.url)), "utf8").replace(
   "<head>",
-  '<head><meta name="song-online" content="1">'
+  [
+    '<head><meta name="song-online" content="1">',
+    '<link rel="manifest" href="/assets/manifest-v1.webmanifest">',
+    '<link rel="icon" type="image/png" href="/assets/ikon-v1-192.png">',
+    '<link rel="apple-touch-icon" href="/assets/ikon-v1-180.png">',
+    '<meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-capable" content="yes">',
+    '<meta name="apple-mobile-web-app-title" content="Song"><meta name="theme-color" content="#062c22">'
+  ].join("")
 );
 var assetDir = fileURLToPath(new URL("./assets/", import.meta.url));
-var assets = new Map(existsSync(assetDir) ? readdirSync(assetDir).map((f) => [`/assets/${f}`, readFileSync(assetDir + f)]) : []);
-var MIME = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", woff2: "font/woff2" };
+var assets = new Map(existsSync(assetDir) ? readdirSync2(assetDir).map((f) => [`/assets/${f}`, readFileSync2(assetDir + f)]) : []);
+var MIME = { js: "text/javascript", css: "text/css", svg: "image/svg+xml", woff2: "font/woff2", png: "image/png", webmanifest: "application/manifest+json" };
 var isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 function readProfile(v) {
   const o = isObject(v) ? v : {};
@@ -957,6 +1145,7 @@ function readAction(v) {
   if (!isObject(v)) return null;
   if (v.type === "start" || v.type === "leave") return { type: v.type };
   if (v.type === "profile") return { type: "profile", profile: readProfile(v.profile) };
+  if (v.type === "emote") return Number.isInteger(v.index) && EMOTES[v.index] ? { type: "emote", index: v.index } : null;
   const move = v.type === "move" ? readMove(v.move) : null;
   return move && { type: "move", move };
 }
@@ -964,11 +1153,11 @@ function send(res, status, body) {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(JSON.stringify(body));
 }
-async function readBody(req) {
+async function readBody(req, limit) {
   let text = "";
   for await (const chunk of req) {
     text += chunk;
-    if (text.length > MAX_BODY) return null;
+    if (text.length > limit) return null;
   }
   try {
     const parsed = JSON.parse(text);
@@ -984,17 +1173,25 @@ function newCode() {
     if (!rooms.has(code)) return code;
   }
 }
+function dropOldestIdle() {
+  const idle = [...rooms.values()].filter((r) => r.idle).sort((a, b) => a.lastActive - b.lastActive)[0];
+  if (!idle) return;
+  idle.close();
+  rooms.delete(idle.code);
+}
 async function api(path, req, res) {
-  const body = await readBody(req);
+  const body = await readBody(req, path === "/api/voice" ? MAX_CLIP + MAX_BODY : MAX_BODY);
   if (!body) return send(res, 400, { error: "Permintaan tidak valid." });
   if (path === "/api/create") {
     const options = readOptions(body.options);
     if (!options) return send(res, 400, { error: "Pengaturan meja tidak valid." });
+    if (rooms.size >= MAX_ROOMS) dropOldestIdle();
     if (rooms.size >= MAX_ROOMS) return send(res, 503, { error: "Server penuh, coba lagi nanti." });
     const room2 = new Room(newCode(), options);
     const token2 = newToken();
     room2.join(token2, readProfile(body.profile));
     rooms.set(room2.code, room2);
+    store.watch(room2);
     return send(res, 200, { code: room2.code, token: token2 });
   }
   const room = rooms.get(typeof body.code === "string" ? cleanCode(body.code) : "");
@@ -1012,6 +1209,19 @@ async function api(path, req, res) {
     const reply = room.act(token, action);
     if (room.closed) rooms.delete(room.code);
     return reply.ok ? send(res, 200, { ok: true }) : send(res, 409, { error: reply.error });
+  }
+  if (path === "/api/voice") {
+    const kind = VOICE_KINDS.find((v) => v.kind === body.kind)?.kind;
+    const { clip } = body;
+    const valid = clip === null || typeof clip === "string" && clip.length <= MAX_CLIP && /^UklGR[A-Za-z0-9+/]+=*$/.test(clip);
+    if (!kind || !valid) return send(res, 400, { error: "Rekaman tidak valid." });
+    if (clip && [...rooms.values()].reduce((n, r) => n + r.voiceSize, 0) > MAX_ALL_CLIPS) return send(res, 503, { error: "Server penuh." });
+    room.setVoice(token, kind, clip);
+    return send(res, 200, { ok: true });
+  }
+  if (path === "/api/voice-get") {
+    const clip = typeof body.id === "string" ? room.voice(body.id) : null;
+    return clip ? send(res, 200, { clip }) : send(res, 404, { error: "Rekaman tidak ada." });
   }
   if (path === "/api/ping") return send(res, 200, { ok: true });
   if (path === "/api/stream") {
@@ -1057,8 +1267,14 @@ setInterval(() => {
   const now = Date.now();
   for (const [code, room] of rooms) {
     room.sweep(now);
-    if (now - room.lastActive > ROOM_IDLE) room.close();
+    if (now - room.lastActive > ROOM_KEEP) room.close();
     if (room.closed) rooms.delete(code);
   }
 }, 2e3).unref();
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.on(signal, () => {
+    store.flush();
+    process.exit(0);
+  });
+}
 server.listen(PORT, "0.0.0.0", () => console.log(`Song Card Game online di port ${PORT}`));
