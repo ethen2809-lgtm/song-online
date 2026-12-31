@@ -177,6 +177,7 @@ function ledger(game, savingsBefore) {
     for (const p of game.players) if (p.id !== to && amount) out.push({ kind, from: p.id, to, amount });
   };
   for (const h of game.history) {
+    if (h.kind === "sambung") continue;
     const spades = h.slots.filter((s) => !s.card.joker && s.card.suit === "S" && s.card.rank === 1).length;
     if (h.playerId && spades) othersPay("as", h.playerId, spades === 2 ? doubleSpade(stakes.spadeFee) : stakes.spadeFee);
   }
